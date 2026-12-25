@@ -160,6 +160,8 @@ final class Config {
     static final String PRAYER_METHOD = "$(prop prayer_method 'karachi')";
     static final boolean PRAYER_HANAFI = $( [ "$(prop prayer_hanafi false)" = "true" ] && echo true || echo false );
     static final String RATES = "$(prop rates '')";
+    static final boolean WEATHER_WALLPAPER = $( [ "$(prop weather_wallpaper false)" = "true" ] && echo true || echo false );
+    static final boolean WEATHER_MOTION = $( [ "$(prop weather_motion true)" = "false" ] && echo false || echo true );
 }
 EOF
 

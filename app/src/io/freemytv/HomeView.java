@@ -264,6 +264,16 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
     private String prayerLine = "";
     private long prayerMinute = -1;
     private int prayerPrefs = -1;
+    // Weatherglass live wallpaper (Ink Mountains), Lite aurora, waving hand, stats capsule
+    private final WeatherSky weatherSky = new WeatherSky();
+    private final InkSky inkSky = new InkSky(weatherSky);
+    private float skyParallax, skyParallaxTarget;
+    private long waveAt;
+    private long liteStatsAt;
+    private String liteStatsLine = "";
+    private final RectF wgPrayerCard = new RectF();
+    private Paint wgLitePill, wgLiteText;
+    private LinearGradient wgAurora;
     private final Dashboard.Host dashboardHost = new Dashboard.Host() {
         @Override public void openInputs() { HomeView.this.openInputs(); }
         @Override public void openCamera(String cameraId) { showCameraById(cameraId); }
@@ -827,6 +837,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         startStatus();
         handler.postDelayed(tick, 15_000);
         playing.start();
+        waveAt = SystemClock.uptimeMillis();
         Dashboard.sync(activity, dashboardHost);
         if (cameraVersionSeen != CameraConfig.version) {
             cameraVersionSeen = CameraConfig.version;
@@ -902,6 +913,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         } catch (RuntimeException ignored) {
         }
         click.release();
+        inkSky.release();
         watchArt.close();   // its thread is shared: nothing is left running for this view
     }
 
@@ -1061,6 +1073,9 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         updateBurn();
         screen.set(0, 0, w, h);
         scene.setSize(w, h);
+        weatherSky.setSize(w, h);
+        inkSky.setSize(w, h);
+        wgAurora = null;
         watchArt.setScale(k);
         makePaints();
         gridLabels = null;
@@ -1234,10 +1249,25 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             if (clockMode()) heroLayer.invalidate();
         }
 
+        boolean wgAnimating = false;
+        if (inkOn()) {
+            skyParallaxTarget = shelf.size() > 1 ? (float) shelfIndex / (shelf.size() - 1) : 0.5f;
+            float pDiff = skyParallaxTarget - skyParallax;
+            if (Math.abs(pDiff) > 0.001f) {
+                skyParallax += pDiff * Math.min(1f, dt * 6f);
+                wgAnimating = true;
+            }
+            if (Prefs.wallpaperMotion()) wgAnimating = true;
+            if (wgAnimating) sky.invalidate();
+        }
+        boolean waving = weatherglassOn() && (SystemClock.uptimeMillis() - waveAt) < Ui.WAVE_MS;
+        if (waving) heroDirty = true;
+
         // Busy: something is moving, or the sheet or the drawer is open.
         boolean busy = tilesMoving || statusMoving || heroMoving || drawerItemsMoving || gridMoving || drawerMoving
                 || menuMoving || sheetMoving || toastFading || heroFading || bgFading || nightMoving || tintMoving || sheetOpen
-                || sheet.value > 0.001f || recentMoving || drawerOpen || drawer.value > 0.001f || toast != null || !toasts.isEmpty();
+                || sheet.value > 0.001f || recentMoving || drawerOpen || drawer.value > 0.001f || toast != null || !toasts.isEmpty()
+                || wgAnimating || waving;
         idle = !busy;
         if (busy) Choreographer.getInstance().postFrameCallback(this);
         else Choreographer.getInstance().postFrameCallbackDelayed(this, 1000);
@@ -1519,9 +1549,38 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
 
     // MARK: - Night look
 
+    private boolean inkOn() { return "ink".equals(Prefs.wallpaper()); }
+    private boolean liteOn() { return "lite".equals(Prefs.wallpaper()); }
+    private boolean weatherglassOn() { return inkOn() || liteOn(); }
+    private int skyCode() {
+        int code = Prefs.skyWeatherCode();
+        return code == Integer.MIN_VALUE ? data.weather.code : code;
+    }
+    private float inkHour() {
+        float picked = Prefs.skyTimeHour();
+        if (picked >= 0) return picked;
+        float hour = Shaders.timeOfDay(System.currentTimeMillis(), 0) / 3_600_000f;
+        float rise = Shaders.timeOfDay(data.weather.sunrise, (long) (InkSky.SUNRISE * 3_600_000L)) / 3_600_000f;
+        float set = Shaders.timeOfDay(data.weather.sunset, (long) (InkSky.SUNSET * 3_600_000L)) / 3_600_000f;
+        return InkSky.canonical(hour, rise, set);
+    }
+
     /** Day or night right now (from the sun at your location); `animate`: with the transition. */
     private void checkNight(boolean animate) {
-        boolean want = data.isNight(System.currentTimeMillis());
+        boolean want;
+        if (liteOn()) {
+            want = true;
+        } else if (inkOn()) {
+            String look = Prefs.liveLook();
+            if ("light".equals(look)) want = false;
+            else if ("dark".equals(look)) want = true;
+            else {
+                float hr = inkHour();
+                want = hr < 5.5f || hr >= 18.0f || WeatherSky.dark(skyCode());
+            }
+        } else {
+            want = data.isNight(System.currentTimeMillis());
+        }
         if (want == nightTarget) return;
         nightTarget = want;
         if (animate && running) {
@@ -1966,9 +2025,12 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         tmp.offset(0, 18 * k);
         shadow.setColor(tone(0x1F000000, 0x52000000));
         shadows.draw(c, tmp, radius, SHADOW_BLUR * k, shadow);
-        // White glass by day; smoked glass at night.
-        scene.liquid(c, platterRect, radius, tone(glassLight(), SMOKE), tone(0.42f, 0.12f), tone(0.03f, 0.08f),
-                tone(30, 34) * k, tone(22, 28) * k, tone(0.65f, 0.95f), 1);
+        boolean clearGlass = inkOn() && "clear".equals(Prefs.glassStyle());
+        // White glass by day; smoked glass at night; lighter sheen when Transparent is chosen.
+        scene.liquid(c, platterRect, radius, tone(glassLight(), SMOKE),
+                clearGlass ? tone(0.18f, 0.06f) : tone(0.42f, 0.12f),
+                clearGlass ? tone(0.01f, 0.03f) : tone(0.03f, 0.08f),
+                tone(30, 34) * k, tone(22, 28) * k, clearGlass ? tone(0.45f, 0.65f) : tone(0.65f, 0.95f), 1);
     }
 
     /** The quotes row's text and sizes, for one set of coins, prices and text size. */
@@ -2093,6 +2155,33 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             c.drawText(line, x + NowPlaying.barsWidth(cap) + gap, base, text);
             text.setColor(textColor);
             return;
+        }
+        if (Prefs.quotes() && ExchangeRates.active()) {
+            List<ExchangeRates.Rate> fx = ExchangeRates.current();
+            if (!fx.isEmpty()) {
+                float cap = Ui.cap(text), spacing = (clock ? 30 : 22) * k;
+                float base = clock ? L_QUOTES_BASE * k : (L_TABBAR_TOP + L_TABBAR_H / 2) * k + Ui.halfCap(text);
+                float total = spacing * (fx.size() - 1);
+                float dotR = 4.5f * k, dotGap = 8 * k;
+                String[] labels = new String[fx.size()];
+                for (int i = 0; i < fx.size(); i++) {
+                    ExchangeRates.Rate r = fx.get(i);
+                    labels[i] = r.code + " " + HomeData.compact(r.price);
+                    total += dotR * 2 + dotGap + text.measureText(labels[i]);
+                }
+                float x = clock ? MARGIN * k : right - total;
+                for (int i = 0; i < fx.size(); i++) {
+                    ExchangeRates.Rate r = fx.get(i);
+                    fill.setShader(null);
+                    fill.setColor(r.changePct >= 0 ? UP_COLOR : DOWN_COLOR);
+                    c.drawCircle(x + dotR, base - cap * 0.42f, dotR, fill);
+                    x += dotR * 2 + dotGap;
+                    c.drawText(labels[i], x, base, text);
+                    x += text.measureText(labels[i]) + spacing;
+                }
+                text.setColor(textColor);
+                return;
+            }
         }
         // One read of the list, so n always matches the coins drawn below.
         int[] coins = HomeData.active();
@@ -2554,6 +2643,43 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         if (top >= 0) drawDrawerTile(c, top);
         if (Prefs.weather()) drawWeatherCard(c, weatherCard);
         if (Prefs.quotes() && HomeData.active().length > 0) drawQuotesCard(c, quotesCard);
+        if (Prefs.prayerTimes()) drawWgPrayerDrawerCard(c);
+    }
+
+    private void drawWgPrayerDrawerCard(Canvas c) {
+        try {
+            double lat = Double.parseDouble(Prefs.latitude());
+            double lon = Double.parseDouble(Prefs.longitude());
+            long now = System.currentTimeMillis();
+            String method = Prefs.prayerMethod();
+            boolean hanafi = Prefs.prayerHanafi();
+            long[] times = PrayerTimes.times(lat, lon, method, hanafi, now, 0);
+            long[] nxt = PrayerTimes.next(lat, lon, method, hanafi, now);
+            float cardW = 360 * k;
+            float left = Prefs.quotes() && HomeData.active().length > 0 ? quotesCard.left - cardW - 24 * k : CONTENT_R * k - cardW;
+            wgPrayerCard.set(left, CARDS_TOP * k, left + cardW, (CARDS_TOP + CARDS_H) * k);
+            drawerCard(c, wgPrayerCard);
+            float x = wgPrayerCard.left + 28 * k, right = wgPrayerCard.right - 28 * k;
+            c.drawText(Ui.tr("Prayer Times"), x, wgPrayerCard.top + 48 * k, cardTitle);
+            float cap = Ui.cap(pricePaint);
+            for (int i = 0; i < 5; i++) {
+                float base = wgPrayerCard.top + (100 + 40 * i) * k;
+                boolean isNext = i == (int) nxt[0] && nxt[1] - now < 24 * 3_600_000L;
+                if (isNext) {
+                    tmp.set(x - 10 * k, base - cap - 8 * k, right + 10 * k, base + 8 * k);
+                    fill.setShader(null);
+                    fill.setColor(tone(0x8CFFFFFF, 0x24FFFFFF));
+                    c.drawRoundRect(tmp, 14 * k, 14 * k, fill);
+                }
+                int ink = drawerInk(isNext ? 1f : 0.86f);
+                hourTemp.setTextAlign(Paint.Align.LEFT);
+                hourTemp.setColor(ink);
+                c.drawText(PrayerTimes.name(i), x, base, hourTemp);
+                hourTemp.setTextAlign(Paint.Align.RIGHT);
+                c.drawText(Ui.time(times[i]), right, base, hourTemp);
+            }
+            hourTemp.setTextAlign(Paint.Align.CENTER);
+        } catch (RuntimeException ignored) {}
     }
 
     /** Square drawer button: symbol and name; an input with no device is dimmed. Focused: white, with dark text. */
@@ -3511,7 +3637,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
                         okDown = true;
                         okHeld = false;
                         handler.removeCallbacks(holdStart);
-                        holdArmed = sheetOpen ? canHold(gridIndex) : canShelfMenu() || canReorder() || canHold();
+                        holdArmed = sheetOpen ? canHold(gridIndex) : canCameraHold() || canShelfMenu() || canReorder() || canHold();
                         if (holdArmed) handler.postDelayed(holdStart, HOLD_MS);
                     } else if (okDown && holdArmed && e.isLongPress()) {
                         hold();
@@ -3795,6 +3921,10 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             openInputs();
             return;
         }
+        if (it.kind == HomeApps.CAMERA) {
+            showCameraById(it.cameraId);
+            return;
+        }
         boolean opened = HomeApps.open(activity, it, this, Math.round(r.left), Math.round(r.top),
                 Math.round(r.width()), Math.round(r.height()));
         if (!opened) showToast(Ui.trf("Couldn't open {app}.", "app", it.label));
@@ -3807,6 +3937,8 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         if (sheetOpen) {
             if (wantsAppMenu(gridIndex)) showAppMenu();
             else toggleShelf();
+        } else if (canCameraHold()) {
+            showCameraQuickMenu();
         } else if (canShelfMenu()) {
             showShelfMenu();
         } else if (canReorder()) {
@@ -4901,7 +5033,7 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
 
     /** The clock, the date and the weather: nothing at the top, or picks without a TMDB key. */
     private boolean clockMode() {
-        return !picksMode() && !continueMode();
+        return weatherglassOn() || (!picksMode() && !continueMode());
     }
 
     /** The small clock at the top right: only where the big clock isn't (Top of the screen on Clock already reads the time there). */
@@ -5200,6 +5332,64 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
 
     // MARK: - Continue Watching: the menu of a held card
 
+    private boolean canCameraHold() {
+        return !sheetOpen && !menuOpen && !reordering && !drawerOpen && zone == Z_SHELF
+                && shelfIndex < shelf.size() && shelf.get(shelfIndex).kind == HomeApps.CAMERA;
+    }
+
+    private void showCameraQuickMenu() {
+        if (!canCameraHold()) return;
+        handler.removeCallbacks(holdStart);
+        holdArmed = false;
+        okDown = false;
+        final HomeApps.Item it = shelf.get(shelfIndex);
+        final List<CameraConfig.Camera> cams = CameraConfig.active(getContext());
+        CameraConfig.Camera found = null;
+        int idx = 0;
+        for (int i = 0; i < cams.size(); i++) {
+            if (it.cameraId != null && it.cameraId.equals(cams.get(i).id)) { found = cams.get(i); idx = i; break; }
+        }
+        final CameraConfig.Camera cam = found;
+        final int camIdx = idx;
+        if (cam == null) return;
+        final String[] opts = cams.size() > 1
+                ? new String[] {Ui.tr("Live popup"), Ui.tr("Fullscreen"), Ui.tr("All cameras"), "VLC", Ui.tr("Refresh still"), Ui.tr("CCTV Cameras")}
+                : new String[] {Ui.tr("Live popup"), Ui.tr("Fullscreen"), "VLC", Ui.tr("Refresh still"), Ui.tr("CCTV Cameras")};
+        new AlertDialog.Builder(activity)
+                .setTitle(cam.displayName())
+                .setItems(opts, (d, which) -> {
+                    String pick = opts[which];
+                    if (Ui.tr("Live popup").equals(pick)) {
+                        List<CameraConfig.Camera> copy = new ArrayList<>();
+                        CameraConfig.Camera tmpCam = cam.copy();
+                        tmpCam.player = CameraConfig.PLAYER_POPUP;
+                        copy.add(tmpCam);
+                        cameraPopup = CameraPopup.open(activity, copy, 0, false, (id, frame) -> {
+                            CameraThumb th = cameraThumbs.get(id);
+                            if (th != null) { it.setTile(th.keep(frame)); tilesDirty = true; platter.invalidate(); wake(); }
+                        });
+                    } else if (Ui.tr("Fullscreen").equals(pick)) {
+                        List<CameraConfig.Camera> copy = new ArrayList<>();
+                        CameraConfig.Camera tmpCam = cam.copy();
+                        tmpCam.player = CameraConfig.PLAYER_FULLSCREEN;
+                        copy.add(tmpCam);
+                        cameraPopup = CameraPopup.open(activity, copy, 0, false, (id, frame) -> {
+                            CameraThumb th = cameraThumbs.get(id);
+                            if (th != null) { it.setTile(th.keep(frame)); tilesDirty = true; platter.invalidate(); wake(); }
+                        });
+                    } else if (Ui.tr("All cameras").equals(pick)) {
+                        openCameraPopup(camIdx, true);
+                    } else if ("VLC".equals(pick)) {
+                        if (!CameraPopup.openExternal(activity, cam, true)) showToast(Ui.tr("Install VLC to open this camera externally."));
+                    } else if (Ui.tr("Refresh still").equals(pick)) {
+                        syncCameraThumbs(true);
+                        showToast(Ui.tr("Refreshing camera still…"));
+                    } else {
+                        CctvSettingsDialog.show(activity);
+                    }
+                }).show();
+    }
+
     private boolean canHold() {
         return zone == Z_WATCH && !sheetOpen && !drawerOpen && continueMode() && watchIndex < watching.size();
     }
@@ -5399,10 +5589,30 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
      */
     private void drawLightSky(Canvas c) {
         long up = SystemClock.uptimeMillis();
+        android.graphics.ColorFilter v = veil(tone(0.32f, 0.42f) * Ui.clamp(drawer.value), blend(0xFFFFFFFF, 0xFF000000, night));
+        if (inkOn()) {
+            inkSky.draw(c, skyCode(), inkHour(), up, skyParallax, Prefs.wallpaperMotion());
+            if (drawer.value > 0.01f) {
+                fill.setShader(null);
+                fill.setColor(Ui.alpha(blend(0xFFFFFFFF, 0xFF000000, night), tone(0.28f, 0.42f) * Ui.clamp(drawer.value)));
+                c.drawRect(screen, fill);
+            }
+            return;
+        }
+        if (liteOn()) {
+            if (wgAurora == null) {
+                wgAurora = new LinearGradient(0, 0, w, h, new int[] {0xFF0B1020, 0xFF132238, 0xFF0A1424, 0xFF070B14}, null, Shader.TileMode.CLAMP);
+            }
+            fill.setColorFilter(v);
+            fill.setShader(wgAurora);
+            fill.setAlpha(255);
+            c.drawRect(screen, fill);
+            fill.setShader(null);
+            fill.setColorFilter(null);
+            return;
+        }
         float e = bgFadeAt == 0 ? 1 : fadeEase(bgFadeAt, up);
         boolean fading = bgFadeAt != 0;
-        // Drawer open: the background lightens (by day) or darkens (at night), as a filter on the drawing itself.
-        android.graphics.ColorFilter v = veil(tone(0.32f, 0.42f) * Ui.clamp(drawer.value), blend(0xFFFFFFFF, 0xFF000000, night));
         if (bgTo == null || (fading && bgFrom == null)) {
             if (lightGradient == null) lightGradient = Ui.gradient(h, 0xFFF5F5F7, 0xFFE2E2E7);
             if (nightGradient == null) nightGradient = Ui.gradient(h, 0xFF1C1C1E, 0xFF0B0B0D);
@@ -5587,18 +5797,53 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
         return Recs.hasKey(getContext());
     }
 
+    private void drawLiteStatsCapsule(Canvas c) {
+        long now = SystemClock.uptimeMillis();
+        if (now - liteStatsAt > 15_000 || liteStatsLine.isEmpty()) {
+            liteStatsAt = now;
+            TvStatus.sampleCpu(getContext());
+            TvStatus.Stats st = TvStatus.read(getContext());
+            int memPct = st.memTotal > 0 ? (int) Math.round(100.0 * st.memUsed / st.memTotal) : 0;
+            String cpu = st.cpuPercent >= 0 ? " · CPU " + st.cpuPercent + "%" : "";
+            liteStatsLine = "RAM " + memPct + "% · " + TvStatus.gb(st.diskFree) + " free" + cpu;
+        }
+        if (wgLitePill == null) {
+            wgLitePill = new Paint(Paint.ANTI_ALIAS_FLAG);
+            wgLiteText = Ui.text(Ui.medium, 21 * k, 0xCCFFFFFF);
+        }
+        float tw = wgLiteText.measureText(liteStatsLine), padX = 20 * k, ph = 40 * k;
+        float right = CONTENT_R * k, top = 136 * k;
+        tmp.set(right - tw - padX * 2, top, right, top + ph);
+        wgLitePill.setColor(0x22FFFFFF);
+        c.drawRoundRect(tmp, ph / 2, ph / 2, wgLitePill);
+        c.drawText(liteStatsLine, tmp.left + padX, tmp.centerY() + Ui.halfCap(wgLiteText), wgLiteText);
+    }
+
     private void drawClock(Canvas c) {
         float x = MARGIN * k;
+        boolean wg = weatherglassOn();
+        float cScale = wg ? Prefs.clockWidgetScale() : 1f;
         String greeting = Prefs.greetingName();
         String head = dateText;
-        if (!greeting.isEmpty()) {
+        if (!greeting.isEmpty() || wg) {
             int hr = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY);
             String part = hr < 5 ? Ui.tr("Good Night") : hr < 12 ? Ui.tr("Good Morning")
                     : hr < 17 ? Ui.tr("Good Afternoon") : hr < 21 ? Ui.tr("Good Evening") : Ui.tr("Good Night");
-            head = part + ", " + greeting + " · " + dateText;
+            head = (greeting.isEmpty() ? part : part + ", " + greeting) + " · " + dateText;
         }
         c.drawText(head, x - Ui.leftBearing(lDate, head), L_DATE_BASE * k, lDate);
+        if (wg) {
+            float hs = 30 * k, hx = x - Ui.leftBearing(lDate, head) + lDate.measureText(head) + 12 * k, hcy = L_DATE_BASE * k - Ui.halfCap(lDate);
+            c.save();
+            c.rotate(Ui.waveAngle(SystemClock.uptimeMillis() - waveAt), hx + hs * 0.35f, hcy + hs * 0.35f);
+            WeatherIcons.wave(getContext(), c, hx + hs / 2, hcy, hs, lDate.getColor());
+            c.restore();
+        }
+        float oldSize = lClock.getTextSize();
+        if (cScale != 1f) lClock.setTextSize(oldSize * cScale);
         c.drawText(clockText, x - Ui.leftBearing(lClock, clockText), L_CLOCK_BASE * k, lClock);
+        if (cScale != 1f) lClock.setTextSize(oldSize);
+
         HomeData.Weather wx = data.weather;
         float base = L_WEATHER_BASE * k;
         if (Prefs.weather() && !Double.isNaN(wx.temp)) {
@@ -5611,10 +5856,28 @@ final class HomeView extends ViewGroup implements Choreographer.FrameCallback, H
             }
             float size = 40 * k;
             String symbol = Symbols.weather(wx.code, wx.isDay);
-            float sw = Symbols.width(getContext(), symbol, size);
-            Symbols.draw(getContext(), c, symbol, x + sw / 2, base - Ui.halfCap(lWeather), size, lWeather.getColor());
-            c.drawText(weatherLine, x + sw + 16 * k, base, lWeather);
+            float sw;
+            if (wg) {
+                float ih = 38 * k;
+                sw = ih * WeatherIcons.ASPECT;
+                if (!WeatherIcons.draw(getContext(), c, symbol, x + sw / 2, base - Ui.halfCap(lWeather), ih)) {
+                    sw = Symbols.width(getContext(), symbol, size);
+                    Symbols.draw(getContext(), c, symbol, x + sw / 2, base - Ui.halfCap(lWeather), size, lWeather.getColor());
+                }
+            } else {
+                sw = Symbols.width(getContext(), symbol, size);
+                Symbols.draw(getContext(), c, symbol, x + sw / 2, base - Ui.halfCap(lWeather), size, lWeather.getColor());
+            }
+            float tx = x + sw + 16 * k;
+            c.drawText(weatherLine, tx, base, lWeather);
+            String city = Prefs.city();
+            if (wg && !city.isEmpty()) {
+                float px = tx + lWeather.measureText(weatherLine) + 28 * k;
+                WeatherIcons.pin(getContext(), c, px + 11 * k, base - Ui.halfCap(lWeather), 22 * k, lDate.getColor());
+                c.drawText(city, px + 30 * k, base, lDate);
+            }
         }
+        if (liteOn()) drawLiteStatsCapsule(c);
         if (Prefs.prayerTimes()) {
             long now = System.currentTimeMillis();
             long minute = now / 60_000L;
